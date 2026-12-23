@@ -17,6 +17,7 @@ License: License: MIT — see LICENSE file for details.
 """
 
 import socket
+import errno
 import argparse
 import datetime
 import json
@@ -177,6 +178,38 @@ VALID_PORT_RANGE = (1, 65535)
 NVD_API_BASE     = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_RATE_LIMIT   = 0.7
 NVD_RATE_LIMIT_NO_KEY = 6.0
+
+_throttle_lock = Lock()
+_probe_delay = 0.0
+_next_probe = 0.0
+_target_host = ""   # name the user typed; used for Host header and SNI
+
+
+def throttle() -> None:
+    """Spaces probes _probe_delay seconds apart across all threads."""
+    global _next_probe
+    if _probe_delay <= 0:
+        return
+    with _throttle_lock:
+        wait = _next_probe - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _next_probe = time.monotonic() + _probe_delay
+
+
+def host_header(target_ip: str, port: int) -> str:
+    host = _target_host or target_ip
+    return host if port in (80, 443) else f"{host}:{port}"
+
+
+def sni_name():
+    """SNI must be a hostname, never an IP address."""
+    try:
+        ipaddress.ip_address(_target_host)
+        return None
+    except ValueError:
+        return _target_host or None
+
 
 def parse_banner_for_version(banner: str) -> str:
     """Extracts the service name and version information from a banner."""
@@ -486,6 +519,7 @@ def analyze_http_headers(target_ip: str, port: int, timeout: float = 4.0) -> dic
     raw_sock = None
     try:
         raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        throttle()
         raw_sock.settimeout(timeout)
         raw_sock.connect((target_ip, port))
 
@@ -494,7 +528,7 @@ def analyze_http_headers(target_ip: str, port: int, timeout: float = 4.0) -> dic
             ctx.check_hostname = False
             ctx.verify_mode    = ssl.CERT_NONE
             try:
-                conn = ctx.wrap_socket(raw_sock, server_hostname=target_ip)
+                conn = ctx.wrap_socket(raw_sock, server_hostname=sni_name())
                 raw_sock = None
             except ssl.SSLError:
                 return result
@@ -504,7 +538,7 @@ def analyze_http_headers(target_ip: str, port: int, timeout: float = 4.0) -> dic
 
         request = (
             f"HEAD / HTTP/1.1\r\n"
-            f"Host: {target_ip}\r\n"
+            f"Host: {host_header(target_ip, port)}\r\n"
             f"User-Agent: Scaptanax/3.0\r\n"
             f"Connection: close\r\n\r\n"
         )
@@ -618,7 +652,10 @@ def banner_grab(target_ip: str, port: int, timeout: float = 2.0) -> str:
     Establishes SSL/TLS connections for ports 443/8443.
     """
     raw_sock = None
+    http_head = (f"HEAD / HTTP/1.1\r\nHost: {host_header(target_ip, port)}\r\n"
+                 "Connection: close\r\n\r\n").encode()
     try:
+        throttle()
         raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         raw_sock.settimeout(timeout)
         raw_sock.connect((target_ip, port))
@@ -628,9 +665,9 @@ def banner_grab(target_ip: str, port: int, timeout: float = 2.0) -> str:
             ctx.check_hostname = False
             ctx.verify_mode    = ssl.CERT_NONE
             try:
-                ssl_sock = ctx.wrap_socket(raw_sock, server_hostname=target_ip)
+                ssl_sock = ctx.wrap_socket(raw_sock, server_hostname=sni_name())
                 ssl_sock.sendall(
-                    b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    http_head
                 )
                 banner   = ssl_sock.recv(2048).decode(errors='ignore').strip()
                 ssl_sock.close()
@@ -643,13 +680,13 @@ def banner_grab(target_ip: str, port: int, timeout: float = 2.0) -> str:
             21:   b"FEAT\r\n",
             22:   b"SSH-2.0-Scaptanax\r\n",
             25:   b"EHLO scaptanax.local\r\n",
-            80:   b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            80:   http_head,
             110:  b"CAPA\r\n",
             143:  b"A001 CAPABILITY\r\n",
             3306: b"\x00\x00\x00\x00\x01",
             5432: b"\x00\x00\x00\x08\x04\xd2\x16\x2f",
             6379: b"PING\r\n",
-            8080: b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            8080: http_head,
         }
 
         probe = probes.get(port, b"HEAD / HTTP/1.0\r\n\r\n")
@@ -709,6 +746,7 @@ def aggressive_service_enum(target_ip: str, port: int, timeout: float = 2.0) -> 
     for probe in ENUM_PROBES:
         raw_sock = None
         try:
+            throttle()
             raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             raw_sock.settimeout(timeout)
             raw_sock.connect((target_ip, port))
@@ -748,7 +786,7 @@ def aggressive_service_enum(target_ip: str, port: int, timeout: float = 2.0) -> 
     return "No Response (filtered?)"
 
 def tcp_connect_scan(target_ip: str, port: int, timeout: float = 1.0,
-                     aggressive: bool = False):
+                     aggressive: bool = False, attempts: int = 1):
     """
     Standard TCP Connect scan.
     If aggressive=True, applies service enumeration to ports that don't return banners.
@@ -756,11 +794,16 @@ def tcp_connect_scan(target_ip: str, port: int, timeout: float = 1.0,
     """
     sock = None
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        result = sock.connect_ex((target_ip, port))
-        sock.close()
-        sock = None
+        for _ in range(attempts):
+            throttle()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            result = sock.connect_ex((target_ip, port))
+            sock.close()
+            sock = None
+            # 0 = open, ECONNREFUSED = closed: both are final answers
+            if result in (0, errno.ECONNREFUSED):
+                break
 
         if result == 0:
             service = PORT_SERVICES.get(port, "Unknown")
@@ -785,21 +828,25 @@ def tcp_connect_scan(target_ip: str, port: int, timeout: float = 1.0,
 
 
 def syn_scan(target_ip: str, port: int, timeout: float = 1.5,
-             aggressive: bool = False):
+             aggressive: bool = False, attempts: int = 1):
     """
     SYN Stealth Scan.
     Requires root/sudo privileges.
     Returns: (port, service, banner) or None
     """
     if not SCAPY_AVAILABLE:
-        return tcp_connect_scan(target_ip, port, timeout, aggressive)
+        return tcp_connect_scan(target_ip, port, timeout, aggressive, attempts)
 
     try:
         src_port = int(RandShort())
         syn_pkt  = IP(dst=target_ip) / TCP(
             sport=src_port, dport=port, flags="S", seq=1000
         )
-        resp = sr1(syn_pkt, timeout=timeout, verbose=0)
+        for _ in range(attempts):
+            throttle()
+            resp = sr1(syn_pkt, timeout=timeout, verbose=0)
+            if resp is not None:
+                break
 
         if resp is None:
             return None
@@ -822,7 +869,7 @@ def syn_scan(target_ip: str, port: int, timeout: float = 1.5,
 
     except PermissionError:
         print(Fore.YELLOW + "\n[!] Root privileges required for SYN scan — falling back to TCP Connect.")
-        return tcp_connect_scan(target_ip, port, timeout, aggressive)
+        return tcp_connect_scan(target_ip, port, timeout, aggressive, attempts)
     except Exception:
         return None
 
@@ -1358,12 +1405,19 @@ def scan_single_target(
     print(Fore.CYAN + f"  Threads : {thread_count}  |  Timeout: {timing['timeout']}s")
     print(Fore.CYAN + f"  Started : {datetime.datetime.now().strftime('%H:%M:%S')}\n")
 
+    global _probe_delay, _target_host
+    _probe_delay = timing["delay"]
+    _target_host = target
+    if _probe_delay:
+        eta = len(ports) * _probe_delay / 60
+        print(Fore.YELLOW + f"  Delay   : {_probe_delay}s per probe (at least {eta:.1f} min)\n")
+
     if use_syn:
         def scan_func(ip, port, timeout):
-            return syn_scan(ip, port, timeout, aggressive=args.sV)
+            return syn_scan(ip, port, timeout, args.sV, timing["retries"])
     else:
         def scan_func(ip, port, timeout):
-            return tcp_connect_scan(ip, port, timeout, aggressive=args.sV)
+            return tcp_connect_scan(ip, port, timeout, args.sV, timing["retries"])
 
     open_ports = []
     lock       = Lock()
