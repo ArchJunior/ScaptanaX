@@ -113,22 +113,22 @@ SERVICE_REGEX = {
     "vsftpd":        r"vsftpd ([\d.]+)",
     "ProFTPD":       r"ProFTPD ([\d.]+)",
     "lighttpd":      r"Server: lighttpd/([\d.]+)",
-    "Tomcat":        r"Apache-Coyote/([\d.]+)|Tomcat/([\d.]+)",
+    "Tomcat":        r"Tomcat/([\d.]+)",
 }
 
-CVE_SEARCH_MAP = {
-    "Apache":        "apache http server",
-    "nginx":         "nginx",
-    "OpenSSH":       "openssh",
-    "Microsoft IIS": "microsoft iis",
-    "MySQL":         "mysql",
-    "Redis":         "redis",
-    "PostgreSQL":    "postgresql",
-    "MongoDB":       "mongodb",
-    "vsftpd":        "vsftpd",
-    "ProFTPD":       "proftpd",
-    "lighttpd":      "lighttpd",
-    "Tomcat":        "apache tomcat",
+CPE_MAP = {
+    "Apache":        ["apache:http_server"],
+    "nginx":         ["f5:nginx", "nginx:nginx"],
+    "OpenSSH":       ["openbsd:openssh"],
+    "Microsoft IIS": ["microsoft:internet_information_services"],
+    "MySQL":         ["oracle:mysql"],
+    "Redis":         ["redis:redis", "redislabs:redis"],
+    "PostgreSQL":    ["postgresql:postgresql"],
+    "MongoDB":       ["mongodb:mongodb"],
+    "vsftpd":        ["vsftpd_project:vsftpd", "beasts:vsftpd"],
+    "ProFTPD":       ["proftpd:proftpd"],
+    "lighttpd":      ["lighttpd:lighttpd"],
+    "Tomcat":        ["apache:tomcat"],
 }
 
 SECURITY_HEADERS = {
@@ -176,6 +176,7 @@ MAX_THREADS      = 500
 VALID_PORT_RANGE = (1, 65535)
 NVD_API_BASE     = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 NVD_RATE_LIMIT   = 0.7
+NVD_RATE_LIMIT_NO_KEY = 6.0
 
 def parse_banner_for_version(banner: str) -> str:
     """Extracts the service name and version information from a banner."""
@@ -289,115 +290,172 @@ def get_timing_params(timing: int) -> dict:
     }
     return profiles.get(timing, profiles[3])
 
-def query_nvd_cve(service_name: str, version: str, max_results: int = 5) -> list:
-    """
-    Queries the NVD (National Vulnerability Database) API v2.
-    Returns a list of CVEs based on service name and version.
+class CVELookupError(Exception):
+    """The lookup could not be completed. This does NOT mean 'no CVEs'."""
 
-    Returns: [{"id": "CVE-...", "score": 9.8, "severity": "CRITICAL", "desc": "..."}, ...]
 
-    Note: Without an API key, the rate limit is 5 requests/30 seconds.
-          Use the NVD_API_KEY environment variable to add an API key.
-    """
-    search_term = CVE_SEARCH_MAP.get(service_name, service_name.lower())
-    if not search_term:
-        return []
-
-    params = {
-        "keywordSearch": f"{search_term} {version}".strip(),
-        "resultsPerPage": max_results,
-        "startIndex": 0,
-    }
-
+def nvd_request(params: dict, retries: int = 3) -> dict:
     url = f"{NVD_API_BASE}?{urllib.parse.urlencode(params)}"
     headers = {"User-Agent": "ScaptanaX"}
-
     api_key = os.environ.get("NVD_API_KEY", "")
     if api_key:
         headers["apiKey"] = api_key
 
-    try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
+    # NVD: 5 requests / 30 s without a key, 50 / 30 s with one
+    pause = NVD_RATE_LIMIT if api_key else NVD_RATE_LIMIT_NO_KEY
 
-        cves = []
-        for item in data.get("vulnerabilities", []):
-            cve_obj = item.get("cve", {})
-            cve_id  = cve_obj.get("id", "N/A")
+    for attempt in range(1, retries + 1):
+        time.sleep(pause)
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            reason = f"HTTP {e.code}"
+            if e.code not in (403, 429, 500, 502, 503, 504):
+                break
+        except (urllib.error.URLError, ValueError, OSError) as e:
+            reason = str(e)
+        if attempt < retries:
+            time.sleep(5 * attempt)
 
-            score    = 0.0
-            severity = "UNKNOWN"
-            metrics  = cve_obj.get("metrics", {})
-
-            if "cvssMetricV31" in metrics:
-                cvss = metrics["cvssMetricV31"][0]["cvssData"]
-                score    = cvss.get("baseScore", 0.0)
-                severity = cvss.get("baseSeverity", "UNKNOWN")
-            elif "cvssMetricV30" in metrics:
-                cvss = metrics["cvssMetricV30"][0]["cvssData"]
-                score    = cvss.get("baseScore", 0.0)
-                severity = cvss.get("baseSeverity", "UNKNOWN")
-            elif "cvssMetricV2" in metrics:
-                cvss = metrics["cvssMetricV2"][0]["cvssData"]
-                score    = cvss.get("baseScore", 0.0)
-                severity = "HIGH" if score >= 7 else ("MEDIUM" if score >= 4 else "LOW")
-
-            desc = "No description"
-            for d in cve_obj.get("descriptions", []):
-                if d.get("lang") == "en":
-                    desc = d.get("value", "")[:200]
-                    break
-
-            cves.append({
-                "id":       cve_id,
-                "score":    score,
-                "severity": severity,
-                "desc":     desc,
-            })
-
-        cves.sort(key=lambda x: x["score"], reverse=True)
-        return cves
-
-    except urllib.error.HTTPError as e:
-        if e.code == 429:
-            return [{"id": "RATE_LIMITED", "score": 0, "severity": "INFO",
-                     "desc": "NVD API rate limit exceeded. Please wait a moment."}]
-        return []
-    except (urllib.error.URLError, json.JSONDecodeError, KeyError, TimeoutError):
-        return []
+    raise CVELookupError(reason)
 
 
-def run_cve_scan(open_ports: list, delay: float = NVD_RATE_LIMIT) -> dict:
+def parse_cve(item: dict) -> dict:
+    cve = item.get("cve", {})
+    score, severity = 0.0, "UNKNOWN"
+    metrics = cve.get("metrics", {})
+    for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+        if metrics.get(key):
+            data = metrics[key][0]["cvssData"]
+            score = data.get("baseScore", 0.0)
+            severity = data.get("baseSeverity") or (
+                "HIGH" if score >= 7 else "MEDIUM" if score >= 4 else "LOW")
+            break
+    desc = next((d.get("value", "") for d in cve.get("descriptions", [])
+                 if d.get("lang") == "en"), "No description")
+    return {"id": cve.get("id", "N/A"), "score": score,
+            "severity": severity, "desc": desc[:200]}
+
+
+def version_key(version: str) -> tuple:
+    """'8.9p1' -> (8, 9, 1, 0, 0, 0), so versions compare numerically."""
+    nums = [int(n) for n in re.findall(r"\d+", version)][:6]
+    return tuple(nums + [0] * (6 - len(nums)))
+
+
+def version_affected(item: dict, product: str, version: str) -> bool:
     """
-    Scans banners of all open ports and queries for CVEs.
-    Returns a port → [cve_list] mapping.
+    Checks the CVE's own CPE data against the detected version. NVD search
+    results alone are not reliable enough (they include other versions).
+    """
+    prefix = f"cpe:2.3:a:{product}:"
+    target = version_key(version)
+    base = version_key(re.sub(r"p\d+$", "", version))
+
+    for config in item.get("cve", {}).get("configurations", []):
+        for node in config.get("nodes", []):
+            for match in node.get("cpeMatch", []):
+                criteria = match.get("criteria", "")
+                if not match.get("vulnerable") or not criteria.startswith(prefix):
+                    continue
+                exact, update = criteria[len(prefix):].split(":")[:2]
+                if exact not in ("*", "-"):
+                    if re.fullmatch(r"p\d+", update):
+                        if version_key(exact + update) == target:
+                            return True
+                    elif version_key(exact) == base:
+                        return True
+                    continue
+
+                low_in = match.get("versionStartIncluding")
+                low_ex = match.get("versionStartExcluding")
+                high_in = match.get("versionEndIncluding")
+                high_ex = match.get("versionEndExcluding")
+                if not (low_in or low_ex or high_in or high_ex):
+                    continue  # no version information at all
+                if ((not low_in or target >= version_key(low_in))
+                        and (not low_ex or target > version_key(low_ex))
+                        and (not high_in or target <= version_key(high_in))
+                        and (not high_ex or target < version_key(high_ex))):
+                    return True
+    return False
+
+
+def query_nvd_cve(service_name: str, version: str, max_results: int = 5) -> list:
+    """
+    Returns the highest scored CVEs whose CPE matches this product version.
+    An empty list means NVD answered and had no match.
+    Raises CVELookupError if the check could not be done.
+    """
+    products = CPE_MAP.get(service_name)
+    if not products:
+        raise CVELookupError("unknown product")
+    if not re.match(r"\d+\.\d+", version or ""):
+        raise CVELookupError("version not detected")
+
+    found = {}
+    for product in products:
+        start = 0
+        while True:
+            data = nvd_request({
+                "virtualMatchString": f"cpe:2.3:a:{product}",
+                "resultsPerPage": 2000,
+                "startIndex": start,
+            })
+            items = data.get("vulnerabilities", [])
+            for item in items:
+                if not version_affected(item, product, version):
+                    continue
+                cve = parse_cve(item)
+                found[cve["id"]] = cve
+            start += len(items)
+            if not items or start >= data.get("totalResults", 0):
+                break
+
+    return sorted(found.values(), key=lambda c: c["score"], reverse=True)[:max_results]
+
+
+def run_cve_scan(open_ports: list) -> dict:
+    """
+    Returns port -> {"service", "version", "cves", "error"}.
+    Ports with no findings are omitted; unchecked ports carry an "error".
     """
     results = {}
-    queried = set()
+    cache = {}
 
     print(Fore.CYAN + "\n[*] Starting CVE scan (NVD API)...")
 
-    for entry in open_ports:
-        port, service, banner = entry[0], entry[1], entry[2]
-
+    for port, _, banner in open_ports:
         svc_name, version = extract_service_name(banner)
-        if not svc_name or svc_name in queried:
+        if not svc_name:
+            print(Fore.YELLOW + f"    ?  Port {port} — NOT CHECKED (service/version not identified)")
+            results[port] = {"service": "Unidentified", "version": "", "cves": [],
+                             "error": "service/version not identified"}
             continue
 
-        queried.add(svc_name)
-        print(Fore.CYAN + f"    → Querying {svc_name} {version}...")
+        key = (svc_name, version)
+        if key not in cache:
+            print(Fore.CYAN + f"    → Querying {svc_name} {version}...")
+            try:
+                cache[key] = (query_nvd_cve(svc_name, version), "")
+            except CVELookupError as e:
+                cache[key] = ([], str(e))
 
-        cves = query_nvd_cve(svc_name, version)
-        if cves:
-            results[port] = {"service": svc_name, "version": version, "cves": cves}
+        cves, error = cache[key]
+        if error:
+            print(Fore.YELLOW + f"    ?  Port {port} {svc_name} {version} — NOT CHECKED ({error})")
+        elif cves:
             top = cves[0]
             color = Fore.RED if top["score"] >= 7 else Fore.YELLOW
-            print(color + f"    ⚠  {top['id']}  CVSS: {top['score']}  [{top['severity']}]")
+            print(color + f"    ⚠  Port {port} {top['id']}  CVSS: {top['score']}  [{top['severity']}]")
         else:
-            print(Fore.GREEN + f"    ✓  {svc_name} {version} — No known CVEs found")
+            print(Fore.GREEN + f"    ✓  Port {port} {svc_name} {version} — no match in NVD")
+            continue
 
-        time.sleep(delay)
+        results[port] = {"service": svc_name, "version": version,
+                         "cves": cves, "error": error}
 
     return results
 
@@ -1044,7 +1102,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
     <div class="card">
       <div class="label">CVEs Found</div>
-      <div class="value red">{{ cve_results | length }}</div>
+      <div class="value red">{{ cve_results.values() | selectattr("cves") | list | length }}</div>
     </div>
     <div class="card">
       <div class="label">HTTP Analysis</div>
@@ -1084,6 +1142,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       Port <span style="color:var(--cyan)">{{ port }}</span> —
       <strong style="color:var(--purple)">{{ data.service }} {{ data.version }}</strong>
     </div>
+    {% if data.error %}
+    <p class="empty">NOT CHECKED: {{ data.error }}</p>
+    {% else %}
     <table>
       <tr><th>CVE ID</th><th>CVSS</th><th>Severity</th><th>Description</th></tr>
       {% for cve in data.cves %}
@@ -1100,6 +1161,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </tr>
       {% endfor %}
     </table>
+    {% endif %}
   </div>
   {% endfor %}
   {% else %}
